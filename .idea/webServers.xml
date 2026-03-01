@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project version="4">
+  <component name="WebServers">
+    <option name="servers">
+      <webServer id="b5d39ece-405e-4f8c-ad0c-079adde43147" name="2.4">
+        <fileTransfer accessType="SFTP" host="connect.bjb1.seetacloud.com" port="41254" sshConfigId="27a61e30-c77e-40c3-96c9-836e2f8c1454" sshConfig="root@connect.bjb1.seetacloud.com:41254 password">
+          <advancedOptions>
+            <advancedOptions dataProtectionLevel="Private" keepAliveTimeout="0" passiveMode="true" shareSSLContext="true" />
+          </advancedOptions>
+        </fileTransfer>
+      </webServer>
+    </option>
+  </component>
+</project>

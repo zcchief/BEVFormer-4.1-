@@ -1,10 +1,5 @@
-# ---------------------------------------------
-# Copyright (c) OpenMMLab. All rights reserved.
-# ---------------------------------------------
-#  Modified by Zhiqi Li
-# ---------------------------------------------
-
 import torch
+import torch.nn as nn
 from mmcv.runner import force_fp32, auto_fp16
 from mmdet.models import DETECTORS
 from mmdet3d.core import bbox3d2result
@@ -15,7 +10,8 @@ import copy
 import numpy as np
 import mmdet3d
 from projects.mmdet3d_plugin.models.utils.bricks import run_time
-from projects.mmdet3d_plugin.bevformer.modules.temporal_bev_queue import BEVTemporalQueue
+from projects.mmdet3d_plugin.bevformer.modules.Augment_Temporal import Temporal_bev_queue, Mamba3DModel
+
 
 @DETECTORS.register_module()
 class BEVFormer(MVXTwoStageDetector):
@@ -43,7 +39,10 @@ class BEVFormer(MVXTwoStageDetector):
                  video_test_mode=False,
                  use_bev_queue=False,
                  bev_queue_length=3,
-                 bev_queue_rotate_center=None
+                 bev_queue_rotate_center=None,
+                 use_mamba_temporal_aug=False,
+                 mamba_warmup_frames=3,
+                 mamba_temporal_cfg=None
                  ):
 
         super(BEVFormer,
@@ -66,19 +65,34 @@ class BEVFormer(MVXTwoStageDetector):
             'prev_angle': 0,
         }
         self.use_bev_queue = use_bev_queue
-        self.bev_temporal_queue = BEVTemporalQueue(
-            max_length=bev_queue_length,
-            rotate_center=bev_queue_rotate_center,
-            rotate_prev_bev=True,
-        )
+        self.use_mamba_temporal_aug = use_mamba_temporal_aug
+        self.mamba_warmup_frames = mamba_warmup_frames
 
+        self.bev_temporal_queue = None
+        if self.use_bev_queue:
+            embed_dims = getattr(self.pts_bbox_head, 'embed_dims', 256)
+            self.bev_temporal_queue = Temporal_bev_queue(
+                mixer_cls=lambda _dim: nn.Identity(),
+                max_length=bev_queue_length,
+                rotate_center=bev_queue_rotate_center,
+                rotate_prev_bev=True,
+                embed_dims=embed_dims,
+                bev_h=self.pts_bbox_head.bev_h,
+                bev_w=self.pts_bbox_head.bev_w,
+            )
 
+        self.temporal_mamba = None
+        if self.use_mamba_temporal_aug:
+            cfg = dict(bev_h=self.pts_bbox_head.bev_h, bev_w=self.pts_bbox_head.bev_w)
+            if mamba_temporal_cfg is not None:
+                cfg.update(mamba_temporal_cfg)
+            self.temporal_mamba = Mamba3DModel(**cfg)
 
     def extract_img_feat(self, img, img_metas, len_queue=None):
         """Extract features of images."""
         B = img.size(0)
         if img is not None:
-            
+
             # input_shape = img.shape[-2:]
             # # update real input shape of each single img
             # for img_meta in img_metas:
@@ -104,7 +118,7 @@ class BEVFormer(MVXTwoStageDetector):
         for img_feat in img_feats:
             BN, C, H, W = img_feat.size()
             if len_queue is not None:
-                img_feats_reshaped.append(img_feat.view(int(B/len_queue), len_queue, int(BN / B), C, H, W))
+                img_feats_reshaped.append(img_feat.view(int(B / len_queue), len_queue, int(BN / B), C, H, W))
             else:
                 img_feats_reshaped.append(img_feat.view(B, int(BN / B), C, H, W))
         return img_feats_reshaped
@@ -114,9 +128,58 @@ class BEVFormer(MVXTwoStageDetector):
         """Extract features from images and points."""
 
         img_feats = self.extract_img_feat(img, img_metas, len_queue=len_queue)
-        
+
         return img_feats
 
+    def _to_hwbs(self, bev):
+        """Convert BEV to [hw, bs, c] for temporal queue processing."""
+        bev_h = self.pts_bbox_head.bev_h
+        bev_w = self.pts_bbox_head.bev_w
+        hw = bev_h * bev_w
+        if bev.dim() != 3:
+            raise ValueError(f'Expected 3D BEV tensor, got shape {tuple(bev.shape)}.')
+        if bev.shape[0] == hw:
+            return bev, 'hwbs'
+        if bev.shape[1] == hw:
+            return bev.permute(1, 0, 2).contiguous(), 'bshwc'
+        raise ValueError(f'Unsupported BEV shape {tuple(bev.shape)} for bev_h*bev_w={hw}.')
+
+    def _restore_prev_bev_format(self, bev_hwbs, src_format):
+        """Restore BEV tensor format after temporal processing."""
+        if src_format == 'hwbs':
+            return bev_hwbs
+        if src_format == 'bshwc':
+            return bev_hwbs.permute(1, 0, 2).contiguous()
+        raise ValueError(f'Unsupported source format: {src_format}.')
+
+    def _build_temporal_aug_prev_bev(self, prev_bev, img_metas):
+        """Update queue and optionally produce Mamba-enhanced prev_bev."""
+        if not self.use_bev_queue or self.bev_temporal_queue is None or prev_bev is None:
+            return prev_bev
+
+        prev_bev_hwbs, src_format = self._to_hwbs(prev_bev)
+        self.bev_temporal_queue.update(prev_bev_hwbs, img_metas)
+
+        if (not self.use_mamba_temporal_aug) or self.temporal_mamba is None:
+            return prev_bev
+
+        if len(self.bev_temporal_queue.queue) < self.mamba_warmup_frames:
+            return prev_bev
+
+        aligned = self.bev_temporal_queue.get_aligned_queue(
+            img_metas, self.pts_bbox_head.bev_h, self.pts_bbox_head.bev_w)
+        if len(aligned) == 0:
+            return prev_bev
+
+        merged = self.bev_temporal_queue.aligned_process(
+            aligned,
+            bev_h=self.pts_bbox_head.bev_h,
+            bev_w=self.pts_bbox_head.bev_w,
+            hybrid_positions=True
+        )
+        enhanced_prev_bev = self.temporal_mamba(merged, return_bev=True)
+        enhanced_prev_bev = enhanced_prev_bev.permute(1, 0, 2).contiguous()  # [hw, bs, c]
+        return self._restore_prev_bev_format(enhanced_prev_bev, src_format)
 
     def forward_pts_train(self,
                           pts_feats,
@@ -164,7 +227,7 @@ class BEVFormer(MVXTwoStageDetector):
             return self.forward_train(**kwargs)
         else:
             return self.forward_test(**kwargs)
-    
+
     def obtain_history_bev(self, imgs_queue, img_metas_list):
         """Obtain history BEV features iteratively. To save GPU memory, gradients are not calculated.
         """
@@ -173,7 +236,7 @@ class BEVFormer(MVXTwoStageDetector):
         with torch.no_grad():
             prev_bev = None
             bs, len_queue, num_cams, C, H, W = imgs_queue.shape
-            imgs_queue = imgs_queue.reshape(bs*len_queue, num_cams, C, H, W)
+            imgs_queue = imgs_queue.reshape(bs * len_queue, num_cams, C, H, W)
             img_feats_list = self.extract_feat(img=imgs_queue, len_queue=len_queue)
             for i in range(len_queue):
                 img_metas = [each[i] for each in img_metas_list]
@@ -183,8 +246,7 @@ class BEVFormer(MVXTwoStageDetector):
                 img_feats = [each_scale[:, i] for each_scale in img_feats_list]
                 prev_bev = self.pts_bbox_head(
                     img_feats, img_metas, prev_bev, only_bev=True)
-                if self.use_bev_queue:
-                    self.bev_temporal_queue.update(prev_bev,img_metas)
+                prev_bev = self._build_temporal_aug_prev_bev(prev_bev, img_metas)
             self.train()
             return prev_bev
 
@@ -225,7 +287,7 @@ class BEVFormer(MVXTwoStageDetector):
         Returns:
             dict: Losses of different branches.
         """
-        
+
         len_queue = img.size(1)
         prev_img = img[:, :-1, ...]
         img = img[:, -1, ...]
@@ -233,7 +295,7 @@ class BEVFormer(MVXTwoStageDetector):
         prev_img_metas = copy.deepcopy(img_metas)
         prev_bev = self.obtain_history_bev(prev_img, prev_img_metas)
 
-        img_metas = [each[len_queue-1] for each in img_metas]
+        img_metas = [each[len_queue - 1] for each in img_metas]
         if not img_metas[0]['prev_bev_exists']:
             prev_bev = None
         img_feats = self.extract_feat(img=img, img_metas=img_metas)
@@ -266,7 +328,6 @@ class BEVFormer(MVXTwoStageDetector):
             if self.use_bev_queue:
                 self.bev_temporal_queue.reset()
 
-
         # Get the delta of ego position and angle between two timestamps.
         tmp_pos = copy.deepcopy(img_metas[0][0]['can_bus'][:3])
         tmp_angle = copy.deepcopy(img_metas[0][0]['can_bus'][-1])
@@ -282,9 +343,7 @@ class BEVFormer(MVXTwoStageDetector):
         # During inference, we save the BEV features and ego motion of each timestamp.
         self.prev_frame_info['prev_pos'] = tmp_pos
         self.prev_frame_info['prev_angle'] = tmp_angle
-        self.prev_frame_info['prev_bev'] = new_prev_bev
-        if self.use_bev_queue:
-            self.bev_temporal_queue.update(new_prev_bev, img_metas[0])
+        self.prev_frame_info['prev_bev'] = self._build_temporal_aug_prev_bev(new_prev_bev, img_metas[0])
         return bbox_results
 
     def get_bev_queue(self, img_metas):

@@ -1,12 +1,3 @@
-# BEvFormer-tiny consumes at lease 6700M GPU memory
-# compared to bevformer_base, bevformer_tiny has
-# smaller backbone: R101-DCN -> R50
-# smaller BEV: 200*200 -> 50*50
-# less encoder layers: 6 -> 3
-# smaller input size: 1600*900 -> 800*450
-# multi-scale feautres -> single scale features (C5)
-
-
 _base_ = [
     '../datasets/custom_nus-3d.py',
     '../_base_/default_runtime.py'
@@ -19,9 +10,6 @@ plugin_dir = 'projects/mmdet3d_plugin/'
 # cloud range accordingly
 point_cloud_range = [-51.2, -51.2, -5.0, 51.2, 51.2, 3.0]
 voxel_size = [0.2, 0.2, 8]
-
-
-
 
 img_norm_cfg = dict(
     mean=[123.675, 116.28, 103.53], std=[58.395, 57.12, 57.375], to_rgb=True)
@@ -40,20 +28,27 @@ input_modality = dict(
     use_external=True)
 
 _dim_ = 256
-_pos_dim_ = _dim_//2
-_ffn_dim_ = _dim_*2
+_pos_dim_ = _dim_ // 2
+_ffn_dim_ = _dim_ * 2
 _num_levels_ = 1
 bev_h_ = 50
 bev_w_ = 50
-queue_length = 3 # each sequence contains `queue_length` frames.
+queue_length = 3  # each sequence contains `queue_length` frames.
 
 model = dict(
-    type='BEVFormer',
+    type='BEVFormer_fp16',
     use_grid_mask=True,
     video_test_mode=True,
     use_bev_queue=True,
     bev_queue_length=3,
-    bev_queue_rotate_center=[bev_h_ // 2, bev_w_ // 2],
+    use_mamba_temporal_aug=True,
+    mamba_warmup_frames=3,
+    mamba_temporal_cfg=dict(
+        arch='small',
+        num_classes=0,
+        bev_h=bev_h_,
+        bev_w=bev_w_,
+    ),
     pretrained=dict(img='torchvision://resnet50'),
     img_backbone=dict(
         type='ResNet',
@@ -128,7 +123,7 @@ model = dict(
                             embed_dims=_dim_,
                             num_heads=8,
                             dropout=0.1),
-                         dict(
+                        dict(
                             type='CustomMSDeformableAttention',
                             embed_dims=_dim_,
                             num_levels=1),
@@ -150,7 +145,7 @@ model = dict(
             num_feats=_pos_dim_,
             row_num_embed=bev_h_,
             col_num_embed=bev_w_,
-            ),
+        ),
         loss_cls=dict(
             type='FocalLoss',
             use_sigmoid=True,
@@ -169,13 +164,12 @@ model = dict(
             type='HungarianAssigner3D',
             cls_cost=dict(type='FocalLossCost', weight=2.0),
             reg_cost=dict(type='BBox3DL1Cost', weight=0.25),
-            iou_cost=dict(type='IoUCost', weight=0.0), # Fake cost. This is just to make it compatible with DETR head.
+            iou_cost=dict(type='IoUCost', weight=0.0),  # Fake cost. This is just to make it compatible with DETR head.
             pc_range=point_cloud_range))))
 
 dataset_type = 'CustomNuScenesDataset'
 data_root = 'data/nuscenes/'
 file_client_args = dict(backend='disk')
-
 
 train_pipeline = [
     dict(type='LoadMultiViewImageFromFiles', to_float32=True),
@@ -193,7 +187,7 @@ train_pipeline = [
 test_pipeline = [
     dict(type='LoadMultiViewImageFromFiles', to_float32=True),
     dict(type='NormalizeMultiviewImage', **img_norm_cfg),
-   
+
     dict(
         type='MultiScaleFlipAug3D',
         img_scale=(1600, 900),
@@ -211,8 +205,8 @@ test_pipeline = [
 ]
 
 data = dict(
-    samples_per_gpu=1,
-    workers_per_gpu=4,
+    samples_per_gpu=2,
+    workers_per_gpu=8,
     train=dict(
         type=dataset_type,
         data_root=data_root,
@@ -230,7 +224,7 @@ data = dict(
     val=dict(type=dataset_type,
              data_root=data_root,
              ann_file=data_root + 'nuscenes_infos_temporal_val.pkl',
-             pipeline=test_pipeline,  bev_size=(bev_h_, bev_w_),
+             pipeline=test_pipeline, bev_size=(bev_h_, bev_w_),
              classes=class_names, modality=input_modality, samples_per_gpu=1),
     test=dict(type=dataset_type,
               data_root=data_root,
@@ -243,7 +237,7 @@ data = dict(
 
 optimizer = dict(
     type='AdamW',
-    lr=2e-4,
+    lr=2.8e-4,
     paramwise_cfg=dict(
         custom_keys={
             'img_backbone': dict(lr_mult=0.1),
@@ -261,7 +255,7 @@ lr_config = dict(
 total_epochs = 24
 evaluation = dict(interval=1, pipeline=test_pipeline)
 
-runner = dict(type='EpochBasedRunner', max_epochs=total_epochs)
+runner = dict(type='EpochBasedRunner_video', max_epochs=total_epochs)
 
 log_config = dict(
     interval=50,
@@ -270,4 +264,6 @@ log_config = dict(
         dict(type='TensorboardLoggerHook')
     ])
 
+fp16 = dict(loss_scale=512.)
 checkpoint_config = dict(interval=1)
+custom_hooks = [dict(type='TransferWeight', priority='LOWEST')]

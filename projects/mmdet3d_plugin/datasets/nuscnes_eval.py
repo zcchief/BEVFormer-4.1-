@@ -2,72 +2,60 @@ import argparse
 import copy
 import json
 import os
-import time
-from typing import Tuple, Dict, Any
-import torch
-import numpy as np
-
-from nuscenes import NuScenes
-from nuscenes.eval.common.config import config_factory
-from nuscenes.eval.common.data_classes import EvalBoxes
-from nuscenes.eval.detection.data_classes import DetectionConfig
-from nuscenes.eval.detection.evaluate import NuScenesEval
-from pyquaternion import Quaternion
-
-from nuscenes import NuScenes
-from nuscenes.eval.common.data_classes import EvalBoxes
-from nuscenes.eval.detection.data_classes import DetectionBox
-from nuscenes.eval.detection.utils import category_to_detection_name
-from nuscenes.eval.tracking.data_classes import TrackingBox
-from nuscenes.utils.data_classes import Box
-from nuscenes.utils.geometry_utils import points_in_box
-from nuscenes.utils.splits import create_splits_scenes
-from nuscenes.eval.common.loaders import load_prediction, add_center_dist, filter_eval_boxes
-import tqdm
-from nuscenes.utils.geometry_utils import view_points, box_in_image, BoxVisibility, transform_matrix
-from torchvision.transforms.functional import rotate
-import pycocotools.mask as mask_util
-# from projects.mmdet3d_plugin.models.utils.visual import save_tensor
-from torchvision.transforms.functional import rotate
-import cv2
-import argparse
-import json
-import os
 import random
 import time
-from typing import Tuple, Dict, Any
+from typing import Any, Dict, Tuple
 
+import cv2
 import numpy as np
-
+import pycocotools.mask as mask_util
+import torch
+import tqdm
+from IPython import embed
+from matplotlib import pyplot as plt
+from mmdet3d.core.bbox.iou_calculators import BboxOverlaps3D
 from nuscenes import NuScenes
 from nuscenes.eval.common.config import config_factory
 from nuscenes.eval.common.data_classes import EvalBoxes
-from nuscenes.eval.common.loaders import load_prediction, load_gt, add_center_dist, filter_eval_boxes
-from nuscenes.eval.detection.algo import accumulate, calc_ap, calc_tp
-from nuscenes.eval.detection.constants import TP_METRICS
-from nuscenes.eval.detection.data_classes import DetectionConfig, DetectionMetrics, DetectionBox, \
-    DetectionMetricDataList
-from nuscenes.eval.detection.render import summary_plot, class_pr_curve, dist_pr_curve, visualize_sample
-from nuscenes.eval.common.utils import quaternion_yaw, Quaternion
-from mmdet3d.core.bbox.iou_calculators import BboxOverlaps3D
-from IPython import embed
-import json
-from typing import Any
-
-import numpy as np
-from matplotlib import pyplot as plt
-
-from nuscenes import NuScenes
-from nuscenes.eval.common.data_classes import EvalBoxes
+from nuscenes.eval.common.loaders import add_center_dist, filter_eval_boxes, load_prediction
 from nuscenes.eval.common.render import setup_axis
-from nuscenes.eval.common.utils import boxes_to_sensor
-from nuscenes.eval.detection.constants import TP_METRICS, DETECTION_NAMES, DETECTION_COLORS, TP_METRICS_UNITS, \
-    PRETTY_DETECTION_NAMES, PRETTY_TP_METRICS
-from nuscenes.eval.detection.data_classes import DetectionMetrics, DetectionMetricData, DetectionMetricDataList
-from nuscenes.utils.data_classes import LidarPointCloud
-from nuscenes.utils.geometry_utils import view_points
-
-
+from nuscenes.eval.common.utils import boxes_to_sensor, quaternion_yaw, Quaternion
+from nuscenes.eval.detection.algo import accumulate, calc_ap, calc_tp
+from nuscenes.eval.detection.constants import (
+    DETECTION_COLORS,
+    DETECTION_NAMES,
+    PRETTY_DETECTION_NAMES,
+    PRETTY_TP_METRICS,
+    TP_METRICS,
+    TP_METRICS_UNITS,
+)
+from nuscenes.eval.detection.data_classes import (
+    DetectionBox,
+    DetectionConfig,
+    DetectionMetricData,
+    DetectionMetricDataList,
+    DetectionMetrics,
+)
+from nuscenes.eval.detection.evaluate import NuScenesEval
+from nuscenes.eval.detection.render import (
+    class_pr_curve,
+    dist_pr_curve,
+    summary_plot,
+    visualize_sample,
+)
+from nuscenes.eval.detection.utils import category_to_detection_name
+from nuscenes.eval.tracking.data_classes import TrackingBox
+from nuscenes.utils.data_classes import Box, LidarPointCloud
+from nuscenes.utils.geometry_utils import (
+    BoxVisibility,
+    box_in_image,
+    points_in_box,
+    transform_matrix,
+    view_points,
+)
+from nuscenes.utils.splits import create_splits_scenes
+from pyquaternion import Quaternion
+from torchvision.transforms.functional import rotate
 
 Axis = Any
 

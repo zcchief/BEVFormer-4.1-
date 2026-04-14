@@ -1,6 +1,7 @@
 import math
 
 import torch
+from mmengine.dist import get_dist_info
 from torch.utils.data import DistributedSampler as _DistributedSampler
 from .sampler import SAMPLER
 
@@ -14,6 +15,12 @@ class DistributedSampler(_DistributedSampler):
                  rank=None,
                  shuffle=True,
                  seed=0):
+        if num_replicas is None or rank is None:
+            _rank, _num_replicas = get_dist_info()
+            if num_replicas is None:
+                num_replicas = _num_replicas
+            if rank is None:
+                rank = _rank
         super().__init__(
             dataset, num_replicas=num_replicas, rank=rank, shuffle=shuffle)
         # for the compatibility from PyTorch 1.3+
@@ -22,7 +29,9 @@ class DistributedSampler(_DistributedSampler):
     def __iter__(self):
         # deterministically shuffle based on epoch
         if self.shuffle:
-            assert False
+            g = torch.Generator()
+            g.manual_seed(self.epoch + self.seed)
+            indices = torch.randperm(len(self.dataset), generator=g).tolist()
         else:
             indices = torch.arange(len(self.dataset)).tolist()
 

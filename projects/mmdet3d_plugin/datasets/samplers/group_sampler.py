@@ -4,11 +4,9 @@ import math
 
 import numpy as np
 import torch
-from mmcv.runner import get_dist_info
+from mmengine.dist import get_dist_info, sync_random_seed
 from torch.utils.data import Sampler
 from .sampler import SAMPLER
-import random
-from IPython import embed
 
 
 @SAMPLER.register_module()
@@ -46,7 +44,7 @@ class DistributedGroupSampler(Sampler):
         self.num_replicas = num_replicas
         self.rank = rank
         self.epoch = 0
-        self.seed = seed if seed is not None else 0
+        self.seed = sync_random_seed(seed if seed is not None else 0)
 
         assert hasattr(self.dataset, 'flag')
         self.flag = self.dataset.flag
@@ -69,9 +67,6 @@ class DistributedGroupSampler(Sampler):
             if size > 0:
                 indice = np.where(self.flag == i)[0]
                 assert len(indice) == size
-                # add .numpy() to avoid bug when selecting indice in parrots.
-                # TODO: check whether torch.randperm() can be replaced by
-                # numpy.random.permutation().
                 indice = indice[list(
                     torch.randperm(int(size), generator=g).numpy())].tolist()
                 extra = int(
@@ -107,4 +102,3 @@ class DistributedGroupSampler(Sampler):
 
     def set_epoch(self, epoch):
         self.epoch = epoch
-

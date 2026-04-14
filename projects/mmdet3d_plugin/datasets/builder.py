@@ -1,17 +1,17 @@
-
 # Copyright (c) OpenMMLab. All rights reserved.
-import copy
 import platform
 import random
 from functools import partial
 
 import numpy as np
-from mmcv.parallel import collate
-from mmcv.runner import get_dist_info
-from mmcv.utils import Registry, build_from_cfg
+from mmengine.dataset import pseudo_collate
+from mmengine.dist import get_dist_info
+from mmengine.registry import Registry
 from torch.utils.data import DataLoader
 
+from mmdet.datasets import DATASETS
 from mmdet.datasets.samplers import GroupSampler
+from mmdet.datasets.builder import _concat_dataset
 from projects.mmdet3d_plugin.datasets.samplers.group_sampler import DistributedGroupSampler
 from projects.mmdet3d_plugin.datasets.samplers.distributed_sampler import DistributedSampler
 from projects.mmdet3d_plugin.datasets.samplers.sampler import build_sampler
@@ -85,7 +85,7 @@ def build_dataloader(dataset,
         batch_size=batch_size,
         sampler=sampler,
         num_workers=num_workers,
-        collate_fn=partial(collate, samples_per_gpu=samples_per_gpu),
+        collate_fn=pseudo_collate,
         pin_memory=False,
         worker_init_fn=init_fn,
         persistent_workers=(num_workers > 0),
@@ -101,13 +101,6 @@ def worker_init_fn(worker_id, num_workers, rank, seed):
     np.random.seed(worker_seed)
     random.seed(worker_seed)
 
-
-# Copyright (c) OpenMMLab. All rights reserved.
-import platform
-from mmcv.utils import Registry, build_from_cfg
-
-from mmdet.datasets import DATASETS
-from mmdet.datasets.builder import _concat_dataset
 
 if platform.system() != 'Windows':
     # https://github.com/pytorch/pytorch/issues/973
@@ -142,6 +135,6 @@ def custom_build_dataset(cfg, default_args=None):
     elif isinstance(cfg.get('ann_file'), (list, tuple)):
         dataset = _concat_dataset(cfg, default_args)
     else:
-        dataset = build_from_cfg(cfg, DATASETS, default_args)
+        dataset = DATASETS.build(cfg, default_args=default_args)
 
     return dataset

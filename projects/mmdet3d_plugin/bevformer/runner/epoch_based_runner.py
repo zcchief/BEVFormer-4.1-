@@ -3,16 +3,9 @@
 #  Modified by Zhiqi Li
 # ---------------------------------------------
 
-import os.path as osp
 import torch
-import mmcv
-from mmcv.runner.base_runner import BaseRunner
-from mmcv.runner.epoch_based_runner import EpochBasedRunner
-from mmcv.runner.builder import RUNNERS
-from mmcv.runner.checkpoint import save_checkpoint
-from mmcv.runner.utils import get_host_info
-from pprint import pprint
-from mmcv.parallel.data_container import DataContainer
+from mmengine.registry import RUNNERS
+from mmengine.runner import EpochBasedRunner
 
 
 @RUNNERS.register_module()
@@ -55,35 +48,73 @@ class EpochBasedRunner_video(EpochBasedRunner):
         self.eval_model.eval()
     
     def run_iter(self, data_batch, train_mode, **kwargs):
+        def _unwrap(item):
+            if hasattr(item, 'data'):
+                data = item.data
+                return data[0] if isinstance(data, list) else data
+            if isinstance(item, list) and len(item) == 1:
+                return item[0]
+            return item
+
         if self.batch_processor is not None:
             assert False
             # outputs = self.batch_processor(
             #     self.model, data_batch, train_mode=train_mode, **kwargs)
         elif train_mode:
-
-            num_samples = data_batch['img'].data[0].size(1)
+            queue_metas = None
+            if 'img' in data_batch and 'img_metas' in data_batch:
+                imgs = _unwrap(data_batch['img'])
+                img_metas = _unwrap(data_batch['img_metas'])
+            else:
+                inputs = data_batch.get('inputs', {})
+                imgs = _unwrap(inputs['img'] if isinstance(inputs, dict) else inputs)
+                data_samples = data_batch.get('data_samples', None)
+                if isinstance(data_samples, list):
+                    img_metas = [ds.metainfo if hasattr(ds, 'metainfo') else ds for ds in data_samples]
+                    if len(data_samples) == 1 and hasattr(data_samples[0], 'metainfo'):
+                        queue_metas = data_samples[0].metainfo.get('queue_metas', None)
+                elif data_samples is not None and hasattr(data_samples, 'metainfo'):
+                    img_metas = data_samples.metainfo
+                    queue_metas = data_samples.metainfo.get('queue_metas', None)
+                else:
+                    img_metas = data_samples
+            if queue_metas is not None:
+                num_samples = len(queue_metas)
+            elif isinstance(img_metas, dict):
+                num_samples = len(img_metas)
+            else:
+                num_samples = imgs.size(1)
             data_list = []
             prev_bev = None
             for i in range(num_samples):
                 data = {}
                 for key in self.keys:
                     if key not in ['img_metas', 'img', 'points']:
-                        data[key] = data_batch[key]
+                        if key in data_batch:
+                            data[key] = data_batch[key]
                     else:
                         if key == 'img':
-                            data['img'] = DataContainer(data=[data_batch['img'].data[0][:, i]], cpu_only=data_batch['img'].cpu_only, stack=True)
+                            if imgs.ndim >= 5 and imgs.size(0) == num_samples:
+                                data['img'] = imgs[i]
+                            else:
+                                data['img'] = imgs[:, i]
                         elif key == 'img_metas':
-                            data['img_metas'] = DataContainer(data=[[each[i] for each in data_batch['img_metas'].data[0]]], cpu_only=data_batch['img_metas'].cpu_only)
+                            if queue_metas is not None:
+                                data['img_metas'] = [queue_metas[i]]
+                            elif isinstance(img_metas, dict):
+                                data['img_metas'] = [img_metas[i]]
+                            else:
+                                data['img_metas'] = [each[i] for each in img_metas]
                         else:
                             assert False
                 data_list.append(data)
             with torch.no_grad():
                 for i in range(num_samples-1):
-                    if data_list[i]['img_metas'].data[0][0]['prev_bev_exists']:
-                        data_list[i]['prev_bev'] = DataContainer(data=[prev_bev], cpu_only=False)
+                    if data_list[i]['img_metas'][0]['prev_bev_exists']:
+                        data_list[i]['prev_bev'] = prev_bev
                     prev_bev = self.eval_model.val_step(data_list[i], self.optimizer, **kwargs)
-            if data_list[-1]['img_metas'].data[0][0]['prev_bev_exists']:
-                data_list[-1]['prev_bev'] = DataContainer(data=[prev_bev], cpu_only=False)
+            if data_list[-1]['img_metas'][0]['prev_bev_exists']:
+                data_list[-1]['prev_bev'] = prev_bev
             outputs = self.model.train_step(data_list[-1], self.optimizer, **kwargs)
         else:
             assert False

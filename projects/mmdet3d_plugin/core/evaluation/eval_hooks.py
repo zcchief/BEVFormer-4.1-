@@ -1,21 +1,17 @@
-
-# Note: Considering that MMCV's EvalHook updated its interface in V1.3.16,
-# in order to avoid strong version dependency, we did not directly
-# inherit EvalHook but BaseDistEvalHook.
+# Note: considering eval hook API differences across versions, this custom hook
+# keeps BEVFormer multi-gpu evaluation behavior while adapting to MMEngine APIs.
 
 import bisect
 import os.path as osp
 
-import mmcv
 import torch.distributed as dist
-from mmcv.runner import DistEvalHook as BaseDistEvalHook
-from mmcv.runner import EvalHook as BaseEvalHook
+from mmengine.hooks import DistEvalHook
+from mmengine.utils import is_list_of
 from torch.nn.modules.batchnorm import _BatchNorm
-from mmdet.core.evaluation.eval_hooks import DistEvalHook
 
 
 def _calc_dynamic_intervals(start_interval, dynamic_interval_list):
-    assert mmcv.is_list_of(dynamic_interval_list, tuple)
+    assert is_list_of(dynamic_interval_list, tuple)
 
     dynamic_milestones = [0]
     dynamic_milestones.extend(
@@ -26,14 +22,14 @@ def _calc_dynamic_intervals(start_interval, dynamic_interval_list):
     return dynamic_milestones, dynamic_intervals
 
 
-class CustomDistEvalHook(BaseDistEvalHook):
+class CustomDistEvalHook(DistEvalHook):
 
-    def __init__(self, *args, dynamic_intervals=None,  **kwargs):
-        super(CustomDistEvalHook, self).__init__(*args, **kwargs)
+    def __init__(self, *args, dynamic_intervals=None, **kwargs):
+        super().__init__(*args, **kwargs)
         self.use_dynamic_intervals = dynamic_intervals is not None
         if self.use_dynamic_intervals:
-            self.dynamic_milestones, self.dynamic_intervals = \
-                _calc_dynamic_intervals(self.interval, dynamic_intervals)
+            self.dynamic_milestones, self.dynamic_intervals = _calc_dynamic_intervals(
+                self.interval, dynamic_intervals)
 
     def _decide_interval(self, runner):
         if self.use_dynamic_intervals:
@@ -43,26 +39,19 @@ class CustomDistEvalHook(BaseDistEvalHook):
             self.interval = self.dynamic_intervals[step - 1]
 
     def before_train_epoch(self, runner):
-        """Evaluate the model only at the start of training by epoch."""
         self._decide_interval(runner)
         super().before_train_epoch(runner)
 
-    def before_train_iter(self, runner):
+    def before_train_iter(self, runner, batch_idx: int = 0, data_batch=None):
         self._decide_interval(runner)
-        super().before_train_iter(runner)
+        super().before_train_iter(runner, batch_idx, data_batch)
 
     def _do_evaluate(self, runner):
-        """perform evaluation and save ckpt."""
-        # Synchronization of BatchNorm's buffer (running_mean
-        # and running_var) is not supported in the DDP of pytorch,
-        # which may cause the inconsistent performance of models in
-        # different ranks, so we broadcast BatchNorm's buffers
-        # of rank 0 to other ranks to avoid this.
+        """Perform evaluation and save ckpt."""
         if self.broadcast_bn_buffer:
             model = runner.model
-            for name, module in model.named_modules():
-                if isinstance(module,
-                              _BatchNorm) and module.track_running_stats:
+            for _, module in model.named_modules():
+                if isinstance(module, _BatchNorm) and module.track_running_stats:
                     dist.broadcast(module.running_var, 0)
                     dist.broadcast(module.running_mean, 0)
 
@@ -73,19 +62,20 @@ class CustomDistEvalHook(BaseDistEvalHook):
         if tmpdir is None:
             tmpdir = osp.join(runner.work_dir, '.eval_hook')
 
-        from projects.mmdet3d_plugin.bevformer.apis.test import custom_multi_gpu_test # to solve circlur  import
+        # solve circular import
+        from projects.mmdet3d_plugin.bevformer.apis.test import custom_multi_gpu_test
 
         results = custom_multi_gpu_test(
             runner.model,
             self.dataloader,
             tmpdir=tmpdir,
             gpu_collect=self.gpu_collect)
+
         if runner.rank == 0:
             print('\n')
-            runner.log_buffer.output['eval_iter_num'] = len(self.dataloader)
+            if hasattr(runner, 'log_buffer'):
+                runner.log_buffer.output['eval_iter_num'] = len(self.dataloader)
 
             key_score = self.evaluate(runner, results)
-
             if self.save_best:
                 self._save_ckpt(runner, key_score)
-  
